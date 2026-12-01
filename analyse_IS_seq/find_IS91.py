@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
-"""find_IS91.py v3 -- localise les insertions IS91 (ter ... ori) et les copies du phage Mu dans les contigs d'un barcode.
-Python seul (pas de BLAST). Usage:
+"""find_IS91.py v4 -- localise les insertions IS91 (ter ... ori) et les copies du phage Mu.
+
+Changements v3 -> v4
+  1. Les reseaux (tandems) sont chaines SANS contrainte de brin : les tandems
+     inverses (tete-tete / queue-queue) sont maintenant detectes.  Nouvelles
+     colonnes array_arch et junction_types.
+  2. La colonne target_4nt du v3 melangeait deux choses : pour une copie INTERNE
+     de tandem elle contenait la jonction terIS-oriIS (CTCG, modele Chandler),
+     pas un site cible.  Separe en junction_4nt / target_4nt + is_array_end.
+     target_4nt n'est renseigne que pour la copie en bout de reseau.
+  3. Detection des extremites tronquees : passe basse stringence (MIN_COV_PART)
+     rapportee dans ter_cov / ori_cov / truncated_end, sans entrer dans
+     l'appariement des unites completes (pas de faux positifs).
+  4. donor_both_sides avec ref_gap ~ expected = plasmide donneur intact :
+     classe donor_intact (ce N'EST PAS un evenement d'insertion).
+  5. Qualite de cartographie exposee : left_seeds / right_seeds / map_quality.
+
+Usage:
     find_IS91.py --header | --header-mu
     find_IS91.py BARCODE contigs.fa  > analysis/is91/BARCODE.tsv
-Lit analysis/samples.tsv et analysis/contig_assignment_meta.tsv (variable IS91_ANALYSIS pour changer le dossier).
-Mu: si sequences/Mu.fa existe, les copies de Mu sont détectées (écrites dans analysis/mu/BARCODE.tsv) et
-les colonnes mu_in_contig / mu_dist sont ajoutées à la table des insertions IS91.
-Conventions: tout est exprimé dans le sens de l'IS (ter -> ori). strand 'plus' = ter->ori vers les
-coordonnées croissantes du contig. Coordonnées 1-based incluses."""
+Lit analysis/samples.tsv et analysis/contig_assignment_meta.tsv (IS91_ANALYSIS).
+Conventions: tout est exprime dans le sens de l'IS (ter -> ori). strand 'plus'
+= ter->ori vers les coordonnees croissantes du contig. Coordonnees 1-based incluses.
+"""
 import sys, os, csv, re
 from collections import defaultdict
 
@@ -16,12 +31,15 @@ ANA = os.environ.get("IS91_ANALYSIS", "analysis")
 REF_FILES = [("CHR", "GCF_056501015.1_ASM5650101v1_genomic.fna"), ("POX38", "pOX38Km.fa"),
              ("pCP54", "pCP54.fa"), ("pCP55", "pCP55.fa"), ("pCP7", "pCP7.fa"), ("MU", "Mu.fa")]
 TARGETS, DONORS = {"CHR", "POX38"}, {"pCP54", "pCP55", "pCP7"}
-EXPECTED = {"pCP7": 945, "pCP54": 1988, "pCP55": 1988}   # ter(début) -> ori(fin) attendu (ori recouvre ter de 4 nt dans pCP54/55)
+EXPECTED = {"pCP7": 945, "pCP54": 1988, "pCP55": 1988}
 TARGET_MAP = {"pxo38km": "pOX38Km", "pox38km": "pOX38Km", "ecoli_chr": "chromosome"}
 SEED, SEEDF = 20, 24
 MIN_COV, MIN_ID = 0.80, 0.88
+MIN_COV_PART = float(os.environ.get("IS91_MIN_COV_PART", "0.45"))   # v4: extremites tronquees
+MIN_SEEDS = int(os.environ.get("IS91_MIN_SEEDS", "20"))             # v4: seuil qualite cartographie
 MAX_SPAN, TANDEM_GAP, JUNC_GAP = 20000, 40, 20
-FLANK = int(os.environ.get("IS91_FLANK", "1000"))   # flancs plus longs = meilleure résolution des répétitions
+DONOR_INTACT_TOL = 20            # v4: |ref_gap - expected| en-dessous = donneur intact
+FLANK = int(os.environ.get("IS91_FLANK", "1000"))
 SN = {"+": "plus", "-": "minus"}
 COMP = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 def rc(s): return s.translate(COMP)[::-1]
@@ -29,8 +47,12 @@ def rc(s): return s.translate(COMP)[::-1]
 COLS = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "contig", "contig_len",
         "assignation", "on_target", "event_class", "oet", "array_id", "copy_index", "n_copies", "strand",
         "ins_start", "ins_end", "ter_start", "ter_end", "ori_start", "ori_end", "ter_to_ori_len",
-        "expected_len", "len_vs_expected", "inner_len", "arr_start", "arr_end", "target_4nt", "ori_tail4",
-        "left_class", "left_map", "right_class", "right_map", "ref_gap", "ref_gap_seq", "ins_strand_on_ref", "array_open",
+        "expected_len", "len_vs_expected", "inner_len", "arr_start", "arr_end",
+        "is_array_end", "junction_4nt", "target_4nt", "ori_tail4",
+        "ter_cov", "ori_cov", "truncated_end",
+        "array_arch", "junction_types",
+        "left_class", "left_map", "left_seeds", "right_class", "right_map", "right_seeds", "map_quality",
+        "ref_gap", "ref_gap_seq", "ins_strand_on_ref", "array_open",
         "mu_in_contig", "mu_dist", "upstream_10nt", "downstream_10nt", "inner_seq"]
 MU_COLS = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "contig", "contig_len",
            "mu_start", "mu_end", "mu_len", "mu_strand", "mu_cov", "inverted_bp", "state", "left_map", "right_map",
@@ -67,9 +89,10 @@ def sw(q, t, match=2, mis=-3, gap=-4):
         elif v == H[i - 1][j] + gap: i -= 1
         else: j -= 1
         al += 1
-    return sc, i, qe, j, te, mt, al      # qs, qe (0-based, qe exclusif), ts, te (exclusif)
+    return sc, i, qe, j, te, mt, al
 
-def find_hits(seq, q, kind):
+def find_hits(seq, q, kind, min_cov=MIN_COV):
+    """v4: min_cov parametrable -> permet une passe basse stringence pour les extremites tronquees."""
     L, out = len(q), []
     for strand in "+-":
         qs = q if strand == "+" else rc(q)
@@ -84,12 +107,13 @@ def find_hits(seq, q, kind):
         for d in reps:
             ws, we = max(0, d - 20), min(len(seq), d + L + 20)
             sc, q0, q1, t0, t1, mt, al = sw(qs, seq[ws:we])
-            if al == 0 or (q1 - q0) / L < MIN_COV or mt / al < MIN_ID: continue
-            ts, te = ws + t0, ws + t1                 # 0-based, te exclusif
-            if strand == "+": lo, hi = ts - q0, te + (L - q1)    # étendue de la requête entière
+            if al == 0 or (q1 - q0) / L < min_cov or mt / al < MIN_ID: continue
+            ts, te = ws + t0, ws + t1
+            if strand == "+": lo, hi = ts - q0, te + (L - q1)
             else:             lo, hi = ts - (L - q1), te + q0
             out.append(dict(kind=kind, strand=strand, s=ts + 1, e=te, score=sc, lo=max(0, lo),
-                            hi=min(len(seq), hi), ident=mt / al, L=L, q0=q0, q1=q1, ts=ts, te=te))
+                            hi=min(len(seq), hi), ident=mt / al, L=L, q0=q0, q1=q1, ts=ts, te=te,
+                            cov=(q1 - q0) / L))
     out.sort(key=lambda h: -h["score"]); kept = []
     for h in out:
         if any(k["kind"] == h["kind"] and min(k["e"], h["e"]) - max(k["s"], h["s"]) + 1 > 0.5 * (h["e"] - h["s"] + 1)
@@ -97,12 +121,14 @@ def find_hits(seq, q, kind):
         kept.append(h)
     return kept
 
-# ---------- références ----------
+# ---------- references ----------
 REFSEQ = {}
 for lab, fn in REF_FILES:
     p = os.path.join(SEQDIR, fn)
     if os.path.exists(p):
         for name, s in read_fasta(p).items(): REFSEQ[f"{lab}|{name}"] = s
+
+EXPLAB = None   # defini plus bas, apres lecture des metadonnees
 
 def map_flank(seq, side):
     n = len(seq)
@@ -124,20 +150,20 @@ def map_flank(seq, side):
             if x[0] - cl[-1][-1][0] <= 6: cl[-1].append(x)
             else: cl.append([x])
         for c in cl:
-            bonus = 3 if key.split("|")[0] == EXPLAB else 0      # préférence pour le réplicon cible attendu
+            bonus = 3 if key.split("|")[0] == EXPLAB else 0
             allc.append((len(c) + bonus, len(c), key, strand, c))
     if not allc: return None
     allc.sort(key=lambda x: -x[0])
     _, nbest, key, strand, c = allc[0]
     if nbest < 2: return None
     near = [x for x in allc if x[1] >= 0.8 * nbest]
-    nloci = len(near)                                              # >1 : séquence répétée, position ambiguë
+    nloci = len(near)
     def mk(x):
         _, nb, k, st, cc = x
         diag, _o = (max(cc, key=lambda y: y[1]) if side == "L" else min(cc, key=lambda y: y[1]))
         if st == "+": ps = n + diag if side == "L" else diag + 1
         else:         ps = diag + 1 if side == "L" else n + diag
-        ps = (ps - 1) % len(REFSEQ[k]) + 1                         # références circulaires
+        ps = (ps - 1) % len(REFSEQ[k]) + 1
         lb, nm = k.split("|", 1)
         return dict(label=lb, ref=nm, strand=st, pos=ps, nseeds=nb, nloci=nloci)
     out = mk(allc[0]); out["alts"] = [mk(x) for x in near]
@@ -151,7 +177,6 @@ def fl_class(m, flank):
     return "target" if m["label"] in TARGETS else ("donor" if m["label"] in DONORS else "other")
 
 def reconcile(lm, rm):
-    """Si un flanc est ambigu (répétition), choisit les loci des deux flancs qui sont consécutifs."""
     if not lm or not rm: return lm, rm
     best = None
     for a in lm["alts"]:
@@ -172,12 +197,9 @@ if MU_REF:
         k = MU_REF[i:i + KMU]
         MU_IDX.setdefault(k, (i, "+")); MU_IDX.setdefault(rc(k), (i, "-"))
 
-# positions (coordonnées Mu.fa = NC_000929.1) des SNP du Mu des clones par rapport à NCBI (diffseq : 4 SNP)
 MU_SNP_POS = [int(x) for x in re.split(r"[,\s]+", os.environ.get("IS91_MU_SNPS", "790,19272,29509,32841").strip()) if x]
 
 def mu_snps(sub):
-    """Allèle à chaque position SNP (ancrage sur 12 nt de part et d'autre, brin direct ou segment inversé).
-    snp_diff = nombre d'allèles différents de Mu.fa (copie de référence extraite du barcode 07)."""
     if not MU_REF: return "NA", "NA"
     out, diff = [], 0
     for p in MU_SNP_POS:
@@ -189,8 +211,8 @@ def mu_snps(sub):
             while i != -1 and i < p + 300:
                 if sub[i + 13:i + 25] == r: base = sub[i + 12]; break
                 i = sub.find(l, i + 1)
-            if base == "NA":                                   # segment inversé : rc(r) base rc(l)
-                j = sub.find(rc(r))                           # le segment inversé est réfléchi : pas de fenêtre
+            if base == "NA":
+                j = sub.find(rc(r))
                 while j != -1:
                     if sub[j + 13:j + 25] == rc(l): base = rc(sub[j + 12]); break
                     j = sub.find(rc(r), j + 1)
@@ -199,7 +221,6 @@ def mu_snps(sub):
     return ",".join(out), diff
 
 def mu_scan(seq):
-    """Copies de Mu dans un contig : intervalles denses en 25-mers de Mu (>= 5 kb)."""
     if not MU_IDX: return []
     get, hits = MU_IDX.get, []
     for i in range(len(seq) - KMU + 1):
@@ -220,7 +241,7 @@ def mu_scan(seq):
     close()
     return copies
 
-# ---------- métadonnées ----------
+# ---------- metadonnees ----------
 bc, fasta = sys.argv[1], sys.argv[2]
 sp = os.path.join(ANA, "samples.tsv"); meta = {}
 if os.path.exists(sp):
@@ -233,6 +254,8 @@ ap = os.path.join(ANA, "contig_assignment_meta.tsv")
 if os.path.exists(ap):
     for r in csv.DictReader(open(ap, encoding="utf-8-sig"), delimiter="\t"):
         if r["barcode"] == bc: assign[r["contig"]] = r["assignation"]
+else:
+    sys.stderr.write(f"ATTENTION: {ap} absent -> assignation/on_target = NA pour tous les contigs\n")
 expected = EXPECTED.get(is_type, "NA")
 EXPLAB = {"pOX38Km": "POX38", "chromosome": "CHR"}.get(exp_t)
 
@@ -281,7 +304,15 @@ def mu_cols(cname, lo0, hi0):
 for cname, seq in contigs.items():
     hits = find_hits(seq, ORI, "ORI") + find_hits(seq, TER, "TER")
     if not hits: continue
-    units = []   # dict(type, strand, ter, ori)
+    # --- v4: passe basse stringence pour reperer les extremites tronquees ---
+    part = []
+    for q, k in ((ORI, "ORI"), (TER, "TER")):
+        for h in find_hits(seq, q, k, MIN_COV_PART):
+            if h["cov"] >= MIN_COV: continue
+            if any(g["kind"] == h["kind"] and min(g["e"], h["e"]) - max(g["s"], h["s"]) > 0 for g in hits): continue
+            part.append(h)
+
+    units = []
     for strand in "+-":
         ev = sorted([h for h in hits if h["strand"] == strand],
                     key=(lambda h: h["s"]) if strand == "+" else (lambda h: -h["e"]))
@@ -307,59 +338,73 @@ for cname, seq in contigs.items():
             if id(h) not in used:
                 units.append(dict(type=h["kind"].lower() + "_only", strand=strand,
                                   ori=h if h["kind"] == "ORI" else None, ter=h if h["kind"] == "TER" else None))
-    # --- tandems ---
-    arrays = []
-    for strand in "+-":
-        us = [u for u in units if u["type"] == "complete" and u["strand"] == strand]
-        key = (lambda u: u["ter"]["lo"]) if strand == "+" else (lambda u: -u["ter"]["hi"])
-        us.sort(key=key); cur = []
-        for u in us:
-            if cur:
-                p = cur[-1]
-                gap = (u["ter"]["lo"] - p["ori"]["hi"]) if strand == "+" else (p["ori"]["lo"] - u["ter"]["hi"])
-                if -10 <= gap <= TANDEM_GAP: cur.append(u); continue
-                arrays.append(cur)
-            cur = [u]
+
+    # ---------- v4: tandems, tous brins confondus ----------
+    comp = [u for u in units if u["type"] == "complete"]
+    for u in comp:
+        u["lo"] = min(u["ter"]["lo"], u["ori"]["lo"]); u["hi"] = max(u["ter"]["hi"], u["ori"]["hi"])
+    comp.sort(key=lambda u: u["lo"])
+    arrays, cur = [], []
+    for u in comp:
+        if cur and -10 <= u["lo"] - cur[-1]["hi"] <= TANDEM_GAP: cur.append(u); continue
         if cur: arrays.append(cur)
+        cur = [u]
+    if cur: arrays.append(cur)
+
+    def junc_type(a, b):
+        """a et b consecutifs sur le contig (a a gauche). head = extremite ter, tail = extremite ori."""
+        ra = "ori" if a["strand"] == "+" else "ter"      # extremite droite de a
+        lb = "ter" if b["strand"] == "+" else "ori"      # extremite gauche de b
+        if ra == "ori" and lb == "ter": return "HT"      # tete-queue
+        if ra == "ter" and lb == "ori": return "HT"
+        if ra == "ori" and lb == "ori": return "TT"      # queue-queue (ori face a ori)
+        return "HH"                                      # tete-tete (ter face a ter)
+
     asg = assign.get(cname, "NA")
     on = "NA" if exp_t == "NA" or asg == "NA" else ("yes" if exp_t == asg else "no")
     base = [bc, is_type, exp_t, passage, brep, clone, cname, len(seq), asg, on]
 
     for ai, arr in enumerate(arrays, 1):
-        st = arr[0]["strand"]
-        if st == "+": a_lo, a_hi = arr[0]["ter"]["lo"], arr[-1]["ori"]["hi"]
-        else:         a_lo, a_hi = arr[-1]["ori"]["lo"], arr[0]["ter"]["hi"]
-        if st == "+": Lf, Rf = seq[max(0, a_lo - FLANK):a_lo], seq[a_hi:a_hi + FLANK]
-        else:         Lf, Rf = rc(seq[a_hi:a_hi + FLANK]), rc(seq[max(0, a_lo - FLANK):a_lo])
+        a_lo, a_hi = arr[0]["lo"], arr[-1]["hi"]
+        jts = [junc_type(a, b) for a, b in zip(arr, arr[1:])]
+        arch = ("single" if len(arr) == 1 else
+                ("head_to_tail" if set(jts) == {"HT"} else "inverted(" + ",".join(jts) + ")"))
+        Lf, Rf = seq[max(0, a_lo - FLANK):a_lo], seq[a_hi:a_hi + FLANK]
+        # orientation du reseau = brin de la premiere unite (sens ter->ori)
+        st0 = arr[0]["strand"]
+        if st0 == "-": Lf, Rf = rc(Rf), rc(Lf)
         lm, rm = map_flank(Lf, "L"), map_flank(Rf, "R")
         lm, rm = reconcile(lm, rm)
         lc, rc_ = fl_class(lm, Lf), fl_class(rm, Rf)
+        lseeds = lm["nseeds"] if lm else 0
+        rseeds = rm["nseeds"] if rm else 0
+        mq = "low" if min(lseeds or 999, rseeds or 999) < MIN_SEEDS else "ok"
+        if lc in ("edge", "unmapped") and rc_ in ("edge", "unmapped"): mq = "low"
         span = a_hi - a_lo; n = len(arr)
         ml = (lm or rm or {}).get("label")
-        if ml in TARGETS: on_a = "yes" if ml == EXPLAB else "no"       # d'après la position cartographiée
+        if ml in TARGETS: on_a = "yes" if ml == EXPLAB else "no"
         else: on_a = on
         b = base[:9] + [on_a]
         opens = []
         for u2 in units:
-            if u2["strand"] != st or u2["type"] not in ("ter_only", "ori_only"): continue
+            if u2["type"] not in ("ter_only", "ori_only"): continue
             h2 = u2["ter"] or u2["ori"]
-            if u2["type"] == "ter_only":     # copie partielle après le dernier ori
-                g = (h2["lo"] - arr[-1]["ori"]["hi"]) if st == "+" else (arr[-1]["ori"]["lo"] - h2["hi"])
-                if -10 <= g <= TANDEM_GAP: opens.append("ter_after_ori")
-            else:                            # ori orphelin avant le premier ter
-                g = (arr[0]["ter"]["lo"] - h2["hi"]) if st == "+" else (h2["lo"] - arr[0]["ter"]["hi"])
-                if -10 <= g <= TANDEM_GAP: opens.append("ori_before_ter")
+            if u2["type"] == "ter_only" and -10 <= h2["lo"] - a_hi <= TANDEM_GAP: opens.append("ter_after_ori")
+            elif u2["type"] == "ori_only" and -10 <= a_lo - h2["hi"] <= TANDEM_GAP: opens.append("ori_before_ter")
+        for h2 in part:                                  # v4: extremite tronquee en bout de reseau
+            if -10 <= h2["lo"] - a_hi <= TANDEM_GAP or -10 <= a_lo - h2["hi"] <= TANDEM_GAP:
+                opens.append("partial_" + h2["kind"].lower())
         aopen = ",".join(sorted(set(opens))) or "no"
         ref_gap, ins_ref, gseq = "NA", "NA", "NA"
         if lm and rm and lm["ref"] == rm["ref"] and lm["strand"] == rm["strand"]:
             fw = REFSEQ[lm["label"] + "|" + lm["ref"]]; RL = len(fw)
             ref_gap = (rm["pos"] - lm["pos"] - 1) if lm["strand"] == "+" else (lm["pos"] - rm["pos"] - 1)
-            ref_gap = (ref_gap + RL // 2) % RL - RL // 2                # distance circulaire signée
+            ref_gap = (ref_gap + RL // 2) % RL - RL // 2
             if 0 < ref_gap <= 6:
                 ext = fw + fw
                 gseq = ext[lm["pos"]:lm["pos"] + ref_gap] if lm["strand"] == "+" else \
                        rc(ext[RL + lm["pos"] - 1 - ref_gap:RL + lm["pos"] - 1])
-        if lm and rm: amb = bool(lm["nloci"] > 1 and rm["nloci"] > 1)       # ambigu seulement si les deux le sont
+        if lm and rm: amb = bool(lm["nloci"] > 1 and rm["nloci"] > 1)
         else: amb = bool((lm or rm or {}).get("nloci", 1) > 1)
         hm = lm or rm
         if hm: ins_ref = SN[hm["strand"]]
@@ -367,8 +412,13 @@ for cname, seq in contigs.items():
         if lc == "donor": oet = "yes"
         elif lc in ("unmapped", "edge") and extra is not None and extra > 100: oet = "maybe"
         else: oet = "no"
-        if n > 1: ecl = "tandem"
-        elif oet == "yes": ecl = "donor_both_sides" if rc_ == "donor" else "OET"
+        # --- classification v4 ---
+        if lc == "donor" and rc_ == "donor":
+            if isinstance(expected, int) and ref_gap != "NA" and abs(ref_gap - expected) <= DONOR_INTACT_TOL:
+                ecl, oet = "donor_intact", "no"          # plasmide donneur non excise : PAS un evenement
+            else: ecl = "donor_both_sides"
+        elif n > 1: ecl = "tandem"
+        elif oet == "yes": ecl = "OET"
         elif oet == "maybe": ecl = "OET_candidate"
         elif lc == "target" and rc_ == "donor": ecl = "ori_side_donor"
         elif lc == "target" and rc_ == "target":
@@ -376,9 +426,8 @@ for cname, seq in contigs.items():
             else: ecl = "repeat_site" if amb else "rearranged_junction"
         elif "mu" in (lc, rc_): ecl = "mu_junction"
         else: ecl = "other_junction"
-        ordered = arr
-        for ci, u in enumerate(ordered, 1):
-            t, o = u["ter"], u["ori"]
+        for ci, u in enumerate(arr, 1):
+            st = u["strand"]; t, o = u["ter"], u["ori"]
             if st == "+":
                 s_, e_ = t["lo"] + 1, o["hi"]; inner = seq[t["e"]:o["s"] - 1]; tail = seq[o["hi"] - 4:o["hi"]]
                 up, dn = seq[max(0, s_ - 11):s_ - 1], seq[e_:e_ + 10]
@@ -386,23 +435,42 @@ for cname, seq in contigs.items():
                 s_, e_ = o["lo"] + 1, t["hi"]; inner = rc(seq[o["e"]:t["s"] - 1]); tail = rc(seq[o["lo"]:o["lo"] + 4])
                 up, dn = rc(seq[e_:e_ + 10]), rc(seq[max(0, s_ - 11):s_ - 1])
             ln = e_ - s_ + 1
+            # v4: la copie est-elle en bout de reseau du cote ori ?
+            nxt = arr[ci] if ci < n else None
+            ori_free = nxt is None or junc_type(u, nxt) != "HT" if st == "+" else (ci == 1 or junc_type(arr[ci - 2], u) != "HT")
+            at_end = "yes" if ori_free else "no"
+            t4 = rc(tail) if ori_free else "NA"           # vrai tetranucleotide cible
+            j4 = "NA" if ori_free else rc(tail)           # jonction terIS-oriIS interne (attendu CTCG)
+            trunc = "yes" if aopen.startswith("partial") or "partial" in aopen else "no"
             rows.append(b + [ecl, oet, ai, ci, n, SN[st], s_, e_, t["s"], t["e"], o["s"], o["e"], ln,
-                                expected, (ln - expected) if isinstance(expected, int) else "NA", len(inner),
-                                a_lo + 1, a_hi, rc(tail), tail, lc, fmt_map(lm), rc_, fmt_map(rm), ref_gap,
-                                gseq, ins_ref, aopen] + mu_cols(cname, a_lo, a_hi) + [up, dn, inner])
+                             expected, (ln - expected) if isinstance(expected, int) else "NA", len(inner),
+                             a_lo + 1, a_hi, at_end, j4, t4, tail,
+                             f"{t.get('cov',1):.2f}", f"{o.get('cov',1):.2f}", trunc,
+                             arch, ",".join(jts) or "NA",
+                             lc, fmt_map(lm), lseeds, rc_, fmt_map(rm), rseeds, mq,
+                             ref_gap, gseq, ins_ref, aopen] + mu_cols(cname, a_lo, a_hi) + [up, dn, inner])
     for u in units:
         if u["type"] == "complete": continue
-        h = u["ter"] or u["ori"]
         t, o = u["ter"], u["ori"]
         d = dict(zip(COLS, base)); lo0 = min(x["s"] for x in (t, o) if x) - 1; hi0 = max(x["e"] for x in (t, o) if x)
         d.update(event_class=u["type"], copy_index=1, n_copies=1, strand=SN[u["strand"]], ins_start=lo0 + 1, ins_end=hi0,
                  ter_start=t["s"] if t else "NA", ter_end=t["e"] if t else "NA",
-                 ori_start=o["s"] if o else "NA", ori_end=o["e"] if o else "NA", expected_len=expected)
+                 ori_start=o["s"] if o else "NA", ori_end=o["e"] if o else "NA", expected_len=expected,
+                 ter_cov=f"{t['cov']:.2f}" if t else "NA", ori_cov=f"{o['cov']:.2f}" if o else "NA")
         d["mu_in_contig"], d["mu_dist"] = mu_cols(cname, lo0, hi0)
+        rows.append([d.get(c, "NA") for c in COLS])
+    for h in part:                                       # v4: extremites tronquees isolees
+        d = dict(zip(COLS, base))
+        d.update(event_class="partial_" + h["kind"].lower(), copy_index=1, n_copies=1, strand=SN[h["strand"]],
+                 ins_start=h["s"], ins_end=h["e"], expected_len=expected, truncated_end="yes",
+                 ter_cov=f"{h['cov']:.2f}" if h["kind"] == "TER" else "NA",
+                 ori_cov=f"{h['cov']:.2f}" if h["kind"] == "ORI" else "NA")
+        d["mu_in_contig"], d["mu_dist"] = mu_cols(cname, h["s"] - 1, h["e"])
         rows.append([d.get(c, "NA") for c in COLS])
 
 for r in rows: assert len(r) == len(COLS), (len(r), len(COLS))
+IDX = COLS.index("ins_start")
 def sk(r):
-    v = r[16]; return (r[6], int(v) if str(v).isdigit() else 0)
+    v = r[IDX]; return (str(r[6]), int(v) if str(v).isdigit() else 0)
 for r in sorted(rows, key=sk):
     print("\t".join(map(str, r)))

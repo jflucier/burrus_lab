@@ -1,78 +1,163 @@
 #!/usr/bin/env python3
-"""summarize_IS91.py -- table par clone + fréquences par type d'IS / passage (+ présence de Mu).
-Usage: summarize_IS91.py analysis/IS91_insertions.tsv analysis/samples.tsv analysis/ [analysis/IS91_mu.tsv]
-Écrit: IS91_per_clone.tsv, IS91_freq_by_passage.tsv, IS91_freq_by_rep.tsv"""
+"""summarize_IS91.py v2 -- a lancer sur la table ANNOTEE (annotate_IS91.py).
+
+Corrections v1 -> v2
+  - Table par EVENEMENT (IS91_events.tsv) : v1 ne gardait qu'un evenement par
+    clone, ce qui rendait impossible la question "nouveaux evenements vs
+    expansion clonale".
+  - Denominateurs coherents : les pourcentages sont calcules sur les evenements
+    retenus (QC), plus un comptage separe des clones.
+  - Les non-evenements sont exclus des frequences : donor_intact (plasmide
+    donneur non excise), assembly_redundant (meme reseau sur plusieurs contigs),
+    cartographie faible, contigs chimeriques.  Ils restent comptes a part.
+  - Utilise target_site (tetranucleotide normalise) et non target_4nt, qui pour
+    une copie interne de tandem contient la jonction terIS-oriIS (CTCG).
+  - Nouvelles sorties : sites (hotspots), architecture des tandems, genes.
+
+Usage: summarize_IS91.py analysis/IS91_insertions_annot.tsv analysis/samples.tsv analysis/ [analysis/IS91_mu.tsv]
+"""
 import csv, sys, os
 from collections import defaultdict, Counter
+
 ev_f, samp_f, outdir = sys.argv[1], sys.argv[2], sys.argv[3]
 mu_f = sys.argv[4] if len(sys.argv) > 4 else None
 TMAP = {"pxo38km": "pOX38Km", "ecoli_chr": "chromosome"}
-COMPLETE = {"simple", "tandem", "OET", "OET_candidate", "rearranged_junction", "repeat_site", "ori_side_donor", "donor_both_sides", "mu_junction", "other_junction"}
+# classes qui representent un evenement d'insertion reel
+REAL = {"simple", "tandem", "OET", "OET_candidate", "cointegrate", "ori_side_donor",
+        "donor_both_sides", "rearranged_junction", "repeat_site", "mu_junction", "other_junction"}
+# classes exclues des frequences (artefacts / non-evenements)
+EXCL = {"donor_intact", "assembly_redundant", "ori_only", "ter_only"}
 
-samples = {}
-for r in csv.DictReader(open(samp_f, encoding="utf-8-sig"), delimiter="\t"):
-    samples[r["sample"].strip()] = r
-events = defaultdict(list)
-for r in csv.DictReader(open(ev_f), delimiter="\t"):
-    if r["event_class"] in COMPLETE and r["copy_index"] == "1":      # une ligne par événement (réseau)
-        events[r["barcode"]].append(r)
+def w(path, header, lines):
+    with open(os.path.join(outdir, path), "w") as fh:
+        fh.write("\t".join(header) + "\n")
+        for l in lines: fh.write("\t".join(str(x) for x in l) + "\n")
 
+samples = {r["sample"].strip(): r for r in csv.DictReader(open(samp_f, encoding="utf-8-sig"), delimiter="\t")}
+rows = list(csv.DictReader(open(ev_f), delimiter="\t"))
+
+# ---------- une ligne par evenement ----------
+events, dropped = [], []
+for r in rows:
+    if r["copy_index"] != "1": continue
+    ec = r.get("event_class_v2", r["event_class"])
+    if ec.startswith("partial_"): continue
+    rec = dict(r); rec["ec"] = ec
+    qc_ok = (ec in REAL and ec not in EXCL
+             and "cartographie faible" not in r.get("flag", "")
+             and "chimerique" not in r.get("flag", ""))
+    rec["qc"] = "pass" if qc_ok else "fail"
+    (events if ec not in EXCL else dropped).append(rec)
+
+# dedoublonne les evenements fusionnes (cointegrats) par event_uid
+seen, uniq = set(), []
+for e in events:
+    u = e.get("event_uid") or f"{e['barcode']}:{e['contig']}:{e['array_id']}"
+    if u in seen: continue
+    seen.add(u); uniq.append(e)
+events = uniq
+
+ECOLS = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "contig", "assignation",
+         "ec", "qc", "flag", "n_copies", "array_arch", "junction_types", "array_open", "strand",
+         "arr_start", "arr_end", "len_vs_expected", "target_site", "target_site_pos", "target_site_strand",
+         "site_ref", "site_pos", "ins_strand_on_ref", "replichore", "leading_strand",
+         "ins_on_lagging_template", "gene", "locus_tag", "product", "location", "dist_to_gene",
+         "left_map", "right_map", "ref_gap", "on_target", "event_uid"]
+w("IS91_events.tsv", ECOLS, [[e.get(c, "NA") for c in ECOLS] for e in
+                             sorted(events, key=lambda e: (e["barcode"], e["contig"], e["array_id"]))])
+
+K = [e for e in events if e["qc"] == "pass"]       # evenements retenus
+
+# ---------- table par clone ----------
+by_bc = defaultdict(list)
+for e in events: by_bc[e["barcode"]].append(e)
 mu = defaultdict(list)
 if mu_f and os.path.exists(mu_f):
     for r in csv.DictReader(open(mu_f), delimiter="\t"): mu[r["barcode"]].append(r)
 
+CCOLS = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "n_events", "n_events_qc",
+         "n_on_target", "max_copies", "archs", "classes", "target_sites", "genes",
+         "mu_present", "mu_n", "mu_states", "n_excluded"]
 clones = []
 for bc, s in sorted(samples.items()):
-    tgt = TMAP.get(s["cible_IS"].lower(), s["cible_IS"])
-    ev = events.get(bc, [])
-    on = [e for e in ev if e["on_target"] == "yes"] or ev        # priorité aux événements sur la cible attendue
-    on.sort(key=lambda e: -int(e["n_copies"]))
-    e = on[0] if on else None
-    rec = dict(barcode=bc, is_type=s["type_IS"], exp_target=tgt, passage=s["passage"],
-               bio_rep=s["N_biol"], clone=s["clone"], n_events=len(ev),
-               n_events_on_target=sum(x["on_target"] == "yes" for x in ev))
-    if e:
-        rec.update(event_class=e["event_class"], oet=e["oet"], n_copies=e["n_copies"], strand=e["strand"],
-                   contig=e["contig"], arr_start=e["arr_start"], arr_end=e["arr_end"],
-                   len_vs_expected=e["len_vs_expected"], target_4nt=e["target_4nt"],
-                   array_open=e["array_open"], left_map=e["left_map"], right_map=e["right_map"], ref_gap=e["ref_gap"], ref_gap_seq=e["ref_gap_seq"],
-                   on_target=e["on_target"])
-    else:
-        rec.update(event_class="none_detected", oet="NA", n_copies=0)
+    ev = by_bc.get(bc, []); k = [e for e in ev if e["qc"] == "pass"]
     m = mu.get(bc, [])
-    states = sorted({x["state"] for x in m})
-    rec.update(mu_present="yes" if m else "no", mu_state="+".join(states) if m else "NA", mu_n=len(m),
-               mu_site=";".join(f"{x['site_ref']}:{x['site_start']}-{x['site_end']}" for x in m if x["site_ref"] != "NA") or "NA",
-               mu_tsd=";".join(x["tsd_seq"] for x in m if x["tsd_seq"] != "NA") or "NA",
-               mu_inverted_bp=max([int(x["inverted_bp"]) for x in m] or [0]),
-               mu_snps=";".join(sorted({x.get("snp_profile", "NA") for x in m})) or "NA")
-    rec["mu_dist_to_array"] = e["mu_dist"] if e else "NA"
-    clones.append(rec)
+    nex = sum(1 for d in dropped if d["barcode"] == bc)
+    clones.append([bc, s["type_IS"], TMAP.get(s["cible_IS"].lower(), s["cible_IS"]), s["passage"],
+                   s["N_biol"], s["clone"], len(ev), len(k),
+                   sum(e["on_target"] == "yes" for e in ev),
+                   max([int(e["n_copies"]) for e in k] or [0]),
+                   ";".join(sorted({e.get("array_arch", "NA") for e in k})) or "NA",
+                   ";".join(f"{a}={b}" for a, b in Counter(e["ec"] for e in ev).most_common()) or "none_detected",
+                   ";".join(sorted({e.get("target_site", "NA") for e in k} - {"NA"})) or "NA",
+                   ";".join(sorted({e.get("gene", "NA") for e in k} - {"NA"})) or "NA",
+                   "yes" if m else "no", len(m),
+                   "+".join(sorted({x["state"] for x in m})) or "NA", nex])
+w("IS91_per_clone.tsv", CCOLS, clones)
 
-cols = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "n_events", "n_events_on_target",
-        "event_class", "oet", "n_copies", "strand", "contig", "arr_start", "arr_end", "len_vs_expected", "array_open",
-        "target_4nt", "left_map", "right_map", "ref_gap", "ref_gap_seq", "on_target",
-        "mu_present", "mu_state", "mu_n", "mu_site", "mu_tsd", "mu_inverted_bp", "mu_snps", "mu_dist_to_array"]
-with open(os.path.join(outdir, "IS91_per_clone.tsv"), "w") as fh:
-    fh.write("\t".join(cols) + "\n")
-    for r in clones: fh.write("\t".join(str(r.get(c, "NA")) for c in cols) + "\n")
-
+# ---------- frequences ----------
 def freq(keys, fn):
-    g = defaultdict(list)
-    for r in clones: g[tuple(r[k] for k in keys)].append(r)
-    with open(os.path.join(outdir, fn), "w") as fh:
-        fh.write("\t".join(keys + ["n_clones", "n_none", "n_simple", "n_OET", "n_OET_candidate", "n_tandem",
-                                   "n_other", "pct_OET", "pct_tandem", "mean_copies_if_insertion", "n_mu", "pct_mu"]) + "\n")
-        for k, rs in sorted(g.items()):
-            n = len(rs); cl = Counter(r["event_class"] for r in rs)
-            ins = [r for r in rs if r["event_class"] != "none_detected"]
-            tand = sum(int(r["n_copies"]) > 1 for r in ins)
-            oet = sum(r["oet"] == "yes" for r in ins)
-            mc = sum(int(r["n_copies"]) for r in ins) / len(ins) if ins else 0
-            other = len(ins) - cl["simple"] - cl["OET"] - cl["OET_candidate"] - cl["tandem"]
-            fh.write("\t".join(list(k) + [str(x) for x in (n, cl["none_detected"], cl["simple"], cl["OET"],
-                     cl["OET_candidate"], cl["tandem"], other)] +
-                     [f"{100*oet/n:.1f}", f"{100*tand/n:.1f}", f"{mc:.2f}",
-                     str(sum(r["mu_present"] == "yes" for r in rs)), f"{100*sum(r['mu_present'] == 'yes' for r in rs)/n:.1f}"]) + "\n")
+    g = defaultdict(list); gc = defaultdict(set)
+    for e in K: g[tuple(e[k] for k in keys)].append(e)
+    for c in clones:
+        d = dict(zip(CCOLS, c))
+        gc[tuple(d[{"is_type": "is_type", "exp_target": "exp_target", "passage": "passage",
+                     "bio_rep": "bio_rep"}[k]] for k in keys)].add(d["barcode"])
+    hdr = keys + ["n_clones", "n_clones_avec_evt", "n_events_qc", "n_simple", "n_tandem", "n_cointegrate",
+                  "n_OET", "n_autre", "pct_tandem_evt", "pct_cointegrate_evt",
+                  "copies_moy_tandem", "copies_max", "pct_HT", "pct_inverse", "n_mu_clones"]
+    lines = []
+    for key in sorted(set(list(g) + list(gc))):
+        ev = g.get(key, []); bcs = gc.get(key, set())
+        n = len(ev) or 0
+        c = Counter(e["ec"] for e in ev)
+        tand = [e for e in ev if int(e["n_copies"]) > 1]
+        cop = [int(e["n_copies"]) for e in tand]
+        arch = Counter(e.get("array_arch", "NA") for e in ev if int(e["n_copies"]) > 1)
+        nht = arch.get("head_to_tail", 0); ninv = sum(v for a, v in arch.items() if a.startswith("inverted"))
+        mus = sum(1 for cl in clones if dict(zip(CCOLS, cl))["mu_present"] == "yes"
+                  and tuple(dict(zip(CCOLS, cl))[k] for k in keys) == key)
+        lines.append(list(key) + [len(bcs), len({e["barcode"] for e in ev}), n,
+                     c["simple"], c["tandem"], c["cointegrate"], c["OET"] + c["OET_candidate"],
+                     n - c["simple"] - c["tandem"] - c["cointegrate"] - c["OET"] - c["OET_candidate"],
+                     f"{100*len(tand)/n:.1f}" if n else "NA",
+                     f"{100*c['cointegrate']/n:.1f}" if n else "NA",
+                     f"{sum(cop)/len(cop):.2f}" if cop else "NA", max(cop) if cop else 0,
+                     f"{100*nht/(nht+ninv):.1f}" if nht + ninv else "NA",
+                     f"{100*ninv/(nht+ninv):.1f}" if nht + ninv else "NA", mus])
+    w(fn, hdr, lines)
+
 freq(["is_type", "exp_target", "passage"], "IS91_freq_by_passage.tsv")
 freq(["is_type", "exp_target", "passage", "bio_rep"], "IS91_freq_by_rep.tsv")
+
+# ---------- sites : hotspots ----------
+sites = defaultdict(list)
+for e in K:
+    if e.get("site_pos", "NA") in ("NA", ""): continue
+    tp = e.get("target_site_pos", "NA")
+    sites[(e["is_type"], e["site_ref"], tp if tp not in ("NA", "") else e["site_pos"])].append(e)
+SC = ["is_type", "site_ref", "site_pos", "target_site", "target_site_strand", "n_events", "n_clones",
+      "n_bio_reps", "passages", "ins_strand_on_ref", "replichore", "ins_on_lagging_template",
+      "copies_min", "copies_max", "gene", "locus_tag", "product", "location", "barcodes"]
+w("IS91_sites.tsv", SC, [[k[0], k[1], k[2], e0.get("target_site", "NA"), e0.get("target_site_strand", "NA"),
+                          len(v), len({e["barcode"] for e in v}), len({e["bio_rep"] for e in v}),
+                          ",".join(sorted({e["passage"] for e in v})),
+                          ",".join(sorted({e["ins_strand_on_ref"] for e in v})),
+                          e0.get("replichore", "NA"), ",".join(sorted({e.get("ins_on_lagging_template", "NA") for e in v})),
+                          min(int(e["n_copies"]) for e in v), max(int(e["n_copies"]) for e in v),
+                          e0.get("gene", "NA"), e0.get("locus_tag", "NA"), e0.get("product", "NA"),
+                          e0.get("location", "NA"), ",".join(sorted({e["barcode"] for e in v}))]
+                         for k, v in sorted(sites.items(), key=lambda x: -len(x[1])) for e0 in [v[0]]])
+
+# ---------- genes touches ----------
+genes = defaultdict(list)
+for e in K:
+    if e.get("gene", "NA") not in ("NA", ""): genes[(e["is_type"], e["gene"], e.get("location", "NA"))].append(e)
+w("IS91_genes.tsv", ["is_type", "gene", "location", "locus_tag", "product", "n_events", "n_clones", "sites"],
+  [[k[0], k[1], k[2], v[0].get("locus_tag", "NA"), v[0].get("product", "NA"), len(v),
+    len({e["barcode"] for e in v}), ",".join(sorted({str(e.get("site_pos", "NA")) for e in v}))]
+   for k, v in sorted(genes.items(), key=lambda x: -len(x[1]))])
+
+sys.stderr.write(f"{len(events)} evenements ({len(K)} retenus QC), {len(dropped)} non-evenements exclus\n")
+sys.stderr.write("ecrit: IS91_events.tsv IS91_per_clone.tsv IS91_freq_by_passage.tsv "
+                 "IS91_freq_by_rep.tsv IS91_sites.tsv IS91_genes.tsv\n")
