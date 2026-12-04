@@ -155,6 +155,31 @@ for g in (a.gff or "").split(","):
     for k, v in load_gff(g.strip()).items(): feats[k].extend(v)
 for k in feats: feats[k].sort()
 
+# bornes de l'element (ter -> ori) dans chaque replicon donneur, pour delimiter
+# le segment de donneur emporte dans un cointegrat
+def locate(sub, fw):
+    for q, st in ((sub, "+"), (rc(sub), "-")):
+        i = fw.find(q[:40])
+        if i >= 0: return i, st
+    return None, None
+ELEM = {}
+try:
+    TER = list(read_fasta(os.path.join(a.seqdir, "ter.fa")).values())[0]
+    ORI = list(read_fasta(os.path.join(a.seqdir, "ori.fa")).values())[0]
+    for (lab, nm), fw in REFSEQ.items():
+        if lab not in ("pCP54", "pCP55", "pCP7"): continue
+        ts, tst = locate(TER, fw); os_, ost = locate(ORI, fw)
+        if ts is None or os_ is None: continue
+        if tst == "+": lo, hi = ts + 1, os_ + len(ORI)
+        else:          lo, hi = os_ + 1, ts + len(TER)
+        ln = (hi - lo) % len(fw)
+        # l'element doit etre un segment plausible ET laisser de la place au
+        # squelette : chez pCP54/pCP55 il fait tout le plasmide -> rejete
+        if 300 <= ln < 0.9 * len(fw): ELEM[lab] = (lo, hi)
+except (IndexError, FileNotFoundError, OSError):
+    sys.stderr.write("note: ter.fa/ori.fa introuvables -> pas de calcul du segment donneur\n")
+if ELEM: sys.stderr.write("element localise: " + ", ".join(f"{k} {v[0]}-{v[1]}" for k, v in ELEM.items()) + "\n")
+
 CHR = next(((k, v) for k, v in REFSEQ.items() if k[0] == "CHR"), None)
 ORIC = TERM = None
 if CHR:
@@ -169,7 +194,8 @@ NEW = ["event_class_v2", "flag", "target_site", "target_site_pos", "target_site_
        "site_ref", "site_pos", "dist_to_oriC", "replichore", "leading_strand", "target_on_lagging_template",
        "gene", "locus_tag", "product", "gene_strand", "location", "dist_to_gene",
        "left_ref", "left_gene", "left_location", "left_dist",
-       "right_ref", "right_gene", "right_location", "right_dist", "event_uid"]
+       "right_ref", "right_gene", "right_location", "right_dist",
+       "coint_donor", "coint_junctions", "coint_span", "coint_genes", "event_uid"]
 
 arrays = {}
 for r in rows:
@@ -206,6 +232,30 @@ for kc, lst in by_contig.items():
         if len(ks) >= 2 and cls & {"OET"} and cls & {"ori_side_donor", "donor_both_sides"}:
             uid = f"COINT:{kc[0]}:{kc[1]}:{lab}"
             for k in ks: coint[k] = uid
+
+# -- 2a-bis. segment de donneur emporte par chaque cointegrat --
+coint_info = {}
+members = defaultdict(list)
+for k, uid in coint.items(): members[uid].append(k)
+for uid, ks in members.items():
+    byl = defaultdict(set)
+    for k in ks:
+        for sd in ("left_map", "right_map"):
+            m = parse_map(arrays[k][sd])
+            if m and m["label"] in ELEM: byl[(m["label"], m["ref"])].add(m["pos"])
+    for (lab, nm), ps in byl.items():
+        if len(ps) < 2: continue
+        fw = REFSEQ[(lab, nm)]; RL = len(fw); elo, ehi = ELEM[lab]
+        a_, b_ = max(ps), min(ps)
+        span = (b_ - a_) % RL
+        mid = (elo + ((ehi - elo) % RL) // 2 - 1) % RL + 1     # milieu de l'element
+        if ((mid - a_) % RL) <= span:                           # mauvais arc : prendre l'autre
+            a_, b_ = b_, a_; span = (b_ - a_) % RL
+        gl = sorted({f[4] for f in feats.get(nm, [])
+                     if ((f[0] - a_) % RL) <= span and ((f[1] - a_) % RL) <= span
+                     and not (elo <= f[0] <= ehi)})
+        coint_info[uid] = (f"{lab}:{nm}", f"{a_}>{b_}", span, ",".join(gl) or "NA")
+        break
 
 # -- 2b. redondance d'assemblage : meme barcode, meme flanc cartographie, meme architecture --
 sig = defaultdict(list)
@@ -272,6 +322,7 @@ for r in rows:
         ann = annotate(feats, hm["ref"], hm["pos"])
     stats[ec] += 1
     out.writerow([r[c] for c in IN] + [ec, flag, site[0], site[1], site[2], site[3],
-                                       sref, spos, doric, rep, lead, lag] + list(ann) + side + [uid])
+                                       sref, spos, doric, rep, lead, lag] + list(ann) + side
+                 + list(coint_info.get(uid, ("NA", "NA", "NA", "NA"))) + [uid])
 sys.stderr.write("classes apres reclassification:\n")
 for k, v in stats.most_common(): sys.stderr.write(f"  {k:24s}{v:5d}\n")

@@ -50,11 +50,15 @@ for r in rows:
     (events if ec not in EXCL else dropped).append(rec)
 
 # dedoublonne les evenements fusionnes (cointegrats) par event_uid
-seen, uniq = set(), []
+byuid = defaultdict(list)
 for e in events:
-    u = e.get("event_uid") or f"{e['barcode']}:{e['contig']}:{e['array_id']}"
-    if u in seen: continue
-    seen.add(u); uniq.append(e)
+    byuid[e.get("event_uid") or f"{e['barcode']}:{e['contig']}:{e['array_id']}"].append(e)
+uniq = []
+for u, ms in byuid.items():
+    e = dict(ms[0])
+    e["n_junctions"] = len(ms)
+    e["junctions"] = ";".join(f"{m['left_ref']}>{m['right_ref']}" for m in ms)
+    uniq.append(e)
 events = uniq
 
 ECOLS = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "contig", "assignation",
@@ -63,6 +67,7 @@ ECOLS = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "con
          "site_ref", "site_pos", "dist_to_oriC", "ins_strand_on_ref", "replichore", "leading_strand",
          "target_on_lagging_template", "gene", "locus_tag", "product", "location", "dist_to_gene",
          "left_ref", "left_gene", "left_location", "right_ref", "right_gene", "right_location",
+         "n_junctions", "junctions", "coint_donor", "coint_junctions", "coint_span", "coint_genes",
          "left_map", "right_map", "ref_gap", "on_target", "event_uid"]
 w("IS91_events.tsv", ECOLS, [[e.get(c, "NA") for c in ECOLS] for e in
                              sorted(events, key=lambda e: (e["barcode"], e["contig"], e["array_id"]))])
