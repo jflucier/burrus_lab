@@ -15,6 +15,16 @@ PROG=/net/nfs-bio/jbod2/def-burrusvi/programs/burrus_lab/analyse_IS_seq
 cd "$BASE"
 GFF=sequences/GCF_056501015.1_ASM5650101v1_genomic.gff
 
+# 0. GenBank -> GFF pour les replicons annotes sous SnapGene
+#    (le seqid doit etre identique au nom de sequence du FASTA correspondant)
+for gb in sequences/*.gb; do
+    [[ -s "$gb" ]] || continue
+    python3 "$PROG/gb2gff.py" "$gb" > "${gb%.gb}.gff"
+done
+EXTRA=$(ls sequences/*.gff 2>/dev/null | grep -v GCF_ | paste -sd, -)
+[[ -n "$EXTRA" ]] && GFF="$GFF,$EXTRA"
+echo "GFF utilises : $GFF"
+
 # 1. fusion des tables brutes
 { python3 "$PROG/find_IS91.py" --header; cat analysis/is91/barcode*.tsv; } > analysis/IS91_insertions.tsv
 { python3 "$PROG/find_IS91.py" --header-mu; cat analysis/mu/barcode*.tsv 2>/dev/null || true; } > analysis/IS91_mu.tsv

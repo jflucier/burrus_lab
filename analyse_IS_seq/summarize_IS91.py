@@ -60,8 +60,9 @@ events = uniq
 ECOLS = ["barcode", "is_type", "exp_target", "passage", "bio_rep", "clone", "contig", "assignation",
          "ec", "qc", "flag", "n_copies", "array_arch", "junction_types", "array_open", "strand",
          "arr_start", "arr_end", "len_vs_expected", "target_site", "target_site_pos", "target_site_strand",
-         "site_ref", "site_pos", "ins_strand_on_ref", "replichore", "leading_strand",
-         "ins_on_lagging_template", "gene", "locus_tag", "product", "location", "dist_to_gene",
+         "site_ref", "site_pos", "dist_to_oriC", "ins_strand_on_ref", "replichore", "leading_strand",
+         "target_on_lagging_template", "gene", "locus_tag", "product", "location", "dist_to_gene",
+         "left_ref", "left_gene", "left_location", "right_ref", "right_gene", "right_location",
          "left_map", "right_map", "ref_gap", "on_target", "event_uid"]
 w("IS91_events.tsv", ECOLS, [[e.get(c, "NA") for c in ECOLS] for e in
                              sorted(events, key=lambda e: (e["barcode"], e["contig"], e["array_id"]))])
@@ -137,13 +138,14 @@ for e in K:
     tp = e.get("target_site_pos", "NA")
     sites[(e["is_type"], e["site_ref"], tp if tp not in ("NA", "") else e["site_pos"])].append(e)
 SC = ["is_type", "site_ref", "site_pos", "target_site", "target_site_strand", "n_events", "n_clones",
-      "n_bio_reps", "passages", "ins_strand_on_ref", "replichore", "ins_on_lagging_template",
+      "n_bio_reps", "passages", "ins_strand_on_ref", "replichore", "dist_to_oriC", "target_on_lagging_template",
       "copies_min", "copies_max", "gene", "locus_tag", "product", "location", "barcodes"]
 w("IS91_sites.tsv", SC, [[k[0], k[1], k[2], e0.get("target_site", "NA"), e0.get("target_site_strand", "NA"),
                           len(v), len({e["barcode"] for e in v}), len({e["bio_rep"] for e in v}),
                           ",".join(sorted({e["passage"] for e in v})),
                           ",".join(sorted({e["ins_strand_on_ref"] for e in v})),
-                          e0.get("replichore", "NA"), ",".join(sorted({e.get("ins_on_lagging_template", "NA") for e in v})),
+                          e0.get("replichore", "NA"), e0.get("dist_to_oriC", "NA"),
+                          ",".join(sorted({e.get("target_on_lagging_template", "NA") for e in v})),
                           min(int(e["n_copies"]) for e in v), max(int(e["n_copies"]) for e in v),
                           e0.get("gene", "NA"), e0.get("locus_tag", "NA"), e0.get("product", "NA"),
                           e0.get("location", "NA"), ",".join(sorted({e["barcode"] for e in v}))]

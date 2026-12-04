@@ -23,6 +23,13 @@ Usage:
       [--gff sequences/GCF_056501015.1_ASM5650101v1_genomic.gff] \
       [--oric POS] [--ter POS]
 
+Colonnes de brin :
+  leading_strand            brin dont la sequence est celle du brin avance neosynthetise.
+                            C'est le MEME brin physique que la matrice du brin retarde,
+                            donc l'ADN transitoirement simple brin de la fourche.
+  target_on_lagging_template  le motif GTTC/CTTG est-il porte par ce brin.
+  dist_to_oriC              distance circulaire signee a oriC (negatif = en amont).
+
 Convention replichore : R1 = d'oriC vers ter dans le sens des coordonnees
 croissantes (brin + = brin avance) ; R2 = l'autre.  Verifiez le sens avec
 --oric/--ter si votre assemblage n'est pas dans l'orientation standard.
@@ -94,10 +101,14 @@ def replichore(pos, oric, term, RL):
     return ("R1", "+") if d1 <= d2 else ("R2", "-")   # (replichore, brin avance)
 
 # ---------- 4. annotation GFF ----------
+def unesc(v):
+    return re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), v)
+
 def load_gff(path):
     feats = defaultdict(list)
     if not path or not os.path.exists(path): return feats
-    want = {"gene", "pseudogene", "CDS", "tRNA", "rRNA", "ncRNA"}
+    want = {"gene", "pseudogene", "CDS", "tRNA", "rRNA", "ncRNA", "misc_feature",
+            "rep_origin", "promoter", "mobile_element", "regulatory", "oriT"}
     for l in open(path):
         if l.startswith("##FASTA"): break
         if l.startswith("#"): continue
@@ -107,7 +118,7 @@ def load_gff(path):
         feats[f[0]].append((int(f[3]), int(f[4]), f[6], f[2],
                             at.get("gene") or at.get("Name") or at.get("locus_tag") or "NA",
                             at.get("locus_tag", "NA"),
-                            at.get("product", at.get("gene_biotype", "NA")).replace("%2C", ",")))
+                            unesc(at.get("product", at.get("gene_biotype", "NA")))))
     for k in feats: feats[k].sort()
     return feats
 
@@ -128,7 +139,7 @@ def annotate(feats, ref, pos):
 # ---------- main ----------
 ap = argparse.ArgumentParser()
 ap.add_argument("ins"); ap.add_argument("seqdir"); ap.add_argument("out")
-ap.add_argument("--gff", default=None)
+ap.add_argument("--gff", default=None, help="un ou plusieurs GFF separes par des virgules (chromosome, pOX38Km, pCP7...)")
 ap.add_argument("--oric", type=int, default=None); ap.add_argument("--ter", type=int, default=None)
 a = ap.parse_args()
 
@@ -139,7 +150,10 @@ for lab, fn in LABEL2FILE.items():
         for n, s in read_fasta(p).items(): REFSEQ[(lab, n)] = s
     else:
         sys.stderr.write(f"note: reference absente {p}\n")
-feats = load_gff(a.gff)
+feats = defaultdict(list)
+for g in (a.gff or "").split(","):
+    for k, v in load_gff(g.strip()).items(): feats[k].extend(v)
+for k in feats: feats[k].sort()
 
 CHR = next(((k, v) for k, v in REFSEQ.items() if k[0] == "CHR"), None)
 ORIC = TERM = None
@@ -152,8 +166,10 @@ if CHR:
 rows = list(csv.DictReader(open(a.ins), delimiter="\t"))
 IN = rows[0].keys() if rows else []
 NEW = ["event_class_v2", "flag", "target_site", "target_site_pos", "target_site_strand", "site_offset",
-       "site_ref", "site_pos", "replichore", "leading_strand", "ins_on_lagging_template",
-       "gene", "locus_tag", "product", "gene_strand", "location", "dist_to_gene", "event_uid"]
+       "site_ref", "site_pos", "dist_to_oriC", "replichore", "leading_strand", "target_on_lagging_template",
+       "gene", "locus_tag", "product", "gene_strand", "location", "dist_to_gene",
+       "left_ref", "left_gene", "left_location", "left_dist",
+       "right_ref", "right_gene", "right_location", "right_dist", "event_uid"]
 
 arrays = {}
 for r in rows:
@@ -220,8 +236,15 @@ for r in rows:
         if r["assignation"] == "partiel_chimere" and ec != "assembly_redundant":
             flag = (flag + "; " if flag else "") + "contig chimerique"
     site = ("NA",) * 4; sref = spos = "NA"
-    rep = lead = lag = "NA"
+    rep = lead = lag = doric = "NA"
     ann = ("NA",) * 6
+    side = []
+    for m in (lm, rm):                      # annotation des DEUX flancs
+        if m:
+            g = annotate(feats, m["ref"], m["pos"])
+            side += [f"{m['label']}:{m['ref']}:{m['pos']}", g[0], g[4], g[5]]
+        else:
+            side += ["NA"] * 4
     hm = lm or rm
     if hm and (hm["label"], hm["ref"]) in REFSEQ and r["ref_gap"] not in ("NA", ""):
         fw = REFSEQ[(hm["label"], hm["ref"])]
@@ -229,17 +252,26 @@ for r in rows:
             site = target_site(fw, lm["pos"], r["ref_gap"], lm["strand"])
         sref, spos = f"{hm['label']}:{hm['ref']}", hm["pos"]
         if hm["label"] == "CHR" and ORIC:
-            rep, lead = replichore(hm["pos"], ORIC, TERM, len(fw))
-            ins = r.get("ins_strand_on_ref", "NA")
-            if ins in ("plus", "minus"):
-                ib = "+" if ins == "plus" else "-"
-                lag = "yes" if ib != lead else "no"     # insere sur la matrice du brin retarde
+            RL = len(fw)
+            rep, lead = replichore(hm["pos"], ORIC, TERM, RL)
+            d = (hm["pos"] - ORIC) % RL                 # distance signee a oriC (circulaire)
+            doric = d if d <= RL // 2 else d - RL
+            # lead = brin dont la sequence est celle du brin avance ; c'est le meme brin
+            # physique que la matrice du brin retarde (ADN transitoirement simple brin).
+            # Le motif cible porte l'information : target_site_strand == lead  =>  motif
+            # sur la matrice du brin retarde.  Repli sur ins_strand_on_ref si pas de motif.
+            ts = site[2] if site[2] in ("+", "-") else None
+            if ts: lag = "yes" if ts == lead else "no"
+            else:
+                ins = r.get("ins_strand_on_ref", "NA")
+                if ins in ("plus", "minus"):
+                    lag = "yes" if ("+" if ins == "plus" else "-") != lead else "no"
         ann = annotate(feats, hm["ref"], hm["pos"])
     elif hm:
         sref, spos = f"{hm['label']}:{hm['ref']}", hm["pos"]
         ann = annotate(feats, hm["ref"], hm["pos"])
     stats[ec] += 1
     out.writerow([r[c] for c in IN] + [ec, flag, site[0], site[1], site[2], site[3],
-                                       sref, spos, rep, lead, lag] + list(ann) + [uid])
+                                       sref, spos, doric, rep, lead, lag] + list(ann) + side + [uid])
 sys.stderr.write("classes apres reclassification:\n")
 for k, v in stats.most_common(): sys.stderr.write(f"  {k:24s}{v:5d}\n")
