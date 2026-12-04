@@ -84,15 +84,33 @@ def target_site(fw, lpos, gap, strand):
     return (best[1], best[2], best[3], best[4])
 
 # ---------- 3. replichore ----------
+DNAA_BOX = ["TTATCCACA", "TGTGGATAA", "TTATCCAAA", "TTTGGATAA", "TTATACACA", "TGTGTATAA"]
+
+def find_oric(seq, nmin=4, win=500):
+    """oriC = l'unique grappe dense de boites DnaA. Beaucoup plus precis que le
+    biais GC (centaine de bases contre dizaines de kb). Renvoie (centre, n, lo, hi)
+    pour la meilleure grappe, ou None."""
+    L = len(seq); ext = seq + seq[:win * 4]
+    hits = sorted({m.start() + 1 for b in DNAA_BOX for m in re.finditer(b, ext) if m.start() < L})
+    best = None
+    for i, h in enumerate(hits):
+        grp = [x for x in hits[i:] if x - h < win]
+        if len(grp) >= nmin and (best is None or len(grp) > best[1]):
+            best = ((h + grp[-1]) // 2, len(grp), h, grp[-1])
+    return best
+
 def gc_skew_landmarks(seq, win=10000):
-    """oriC ~ minimum du biais GC cumule, terminus ~ maximum."""
-    cum, c, lo, hi, lop, hip = 0, 0, 0, 0, 0, 0
+    """oriC ~ minimum du biais GC cumule, terminus ~ maximum.
+    Renvoie (None, ter) si le cumul ne descend jamais sous sa valeur de depart :
+    dans ce cas le minimum n'est pas localise, il coincide avec le point de depart
+    et la fonction ne peut pas le distinguer d'une absence de signal."""
+    cum, lo, hi, lop, hip = 0, 0, 0, 0, 0
     for i in range(0, len(seq) - win + 1, win):
         w = seq[i:i + win]
         cum += w.count("G") - w.count("C")
         if cum < lo: lo, lop = cum, i + win // 2
         if cum > hi: hi, hip = cum, i + win // 2
-    return lop + 1, hip + 1
+    return (lop + 1 if lo < 0 else None), hip + 1
 
 def replichore(pos, oric, term, RL):
     """R1 = d'oriC vers ter en coordonnees croissantes."""
@@ -182,16 +200,31 @@ if ELEM: sys.stderr.write("element localise: " + ", ".join(f"{k} {v[0]}-{v[1]}" 
 
 CHR = next(((k, v) for k, v in REFSEQ.items() if k[0] == "CHR"), None)
 ORIC = TERM = None
+NEAR_ORIC = int(os.environ.get("IS91_NEAR_ORIC", "2000"))   # zone ou le replichore est indefini
 if CHR:
-    ORIC, TERM = gc_skew_landmarks(CHR[1])
-    if a.oric: ORIC = a.oric
+    skew_oric, TERM = gc_skew_landmarks(CHR[1])
+    box = find_oric(CHR[1])
+    if box:
+        ORIC, src = box[0], f"grappe de {box[1]} boites DnaA {box[2]}-{box[3]}"
+    elif skew_oric:
+        ORIC, src = skew_oric, "minimum du biais GC cumule"
+    else:
+        src = "AUCUNE"
+        sys.stderr.write("ATTENTION: oriC non localise (aucune grappe de boites DnaA, et le biais GC\n"
+                         "           cumule ne descend jamais sous sa valeur de depart). Les colonnes\n"
+                         "           replichore / leading_strand / target_on_lagging_template seront NA.\n"
+                         "           Fournissez --oric pour les calculer.\n")
+    if a.oric: ORIC, src = a.oric, "fourni par --oric"
     if a.ter: TERM = a.ter
-    sys.stderr.write(f"chromosome {CHR[0][1]} {len(CHR[1])} bp | oriC~{ORIC} ter~{TERM}\n")
+    if ORIC and skew_oric and abs(((skew_oric - ORIC + len(CHR[1]) // 2) % len(CHR[1])) - len(CHR[1]) // 2) > 50000:
+        sys.stderr.write(f"ATTENTION: les deux estimations d'oriC divergent ({ORIC} vs {skew_oric} par biais GC)\n")
+    sys.stderr.write(f"chromosome {CHR[0][1]} {len(CHR[1])} bp | oriC={ORIC} ({src}) | ter~{TERM}"
+                     f" | zone indefinie +/-{NEAR_ORIC} bp\n")
 
 rows = list(csv.DictReader(open(a.ins), delimiter="\t"))
 IN = rows[0].keys() if rows else []
 NEW = ["event_class_v2", "flag", "target_site", "target_site_pos", "target_site_strand", "site_offset",
-       "site_ref", "site_pos", "dist_to_oriC", "replichore", "leading_strand", "target_on_lagging_template",
+       "site_ref", "site_pos", "dist_to_oriC", "near_oriC", "replichore", "leading_strand", "target_on_lagging_template",
        "gene", "locus_tag", "product", "gene_strand", "location", "dist_to_gene",
        "left_ref", "left_gene", "left_location", "left_dist",
        "right_ref", "right_gene", "right_location", "right_dist",
@@ -286,7 +319,7 @@ for r in rows:
         if r["assignation"] == "partiel_chimere" and ec != "assembly_redundant":
             flag = (flag + "; " if flag else "") + "contig chimerique"
     site = ("NA",) * 4; sref = spos = "NA"
-    rep = lead = lag = doric = "NA"
+    rep = lead = lag = doric = near = "NA"
     ann = ("NA",) * 6
     side = []
     for m in (lm, rm):                      # annotation des DEUX flancs
@@ -301,7 +334,7 @@ for r in rows:
         if lm and rm and lm["ref"] == rm["ref"]:
             site = target_site(fw, lm["pos"], r["ref_gap"], lm["strand"])
         sref, spos = f"{hm['label']}:{hm['ref']}", hm["pos"]
-        if hm["label"] == "CHR" and ORIC:
+        if hm["label"] == "CHR" and ORIC and TERM:
             RL = len(fw)
             rep, lead = replichore(hm["pos"], ORIC, TERM, RL)
             d = (hm["pos"] - ORIC) % RL                 # distance signee a oriC (circulaire)
@@ -310,19 +343,25 @@ for r in rows:
             # physique que la matrice du brin retarde (ADN transitoirement simple brin).
             # Le motif cible porte l'information : target_site_strand == lead  =>  motif
             # sur la matrice du brin retarde.  Repli sur ins_strand_on_ref si pas de motif.
-            ts = site[2] if site[2] in ("+", "-") else None
-            if ts: lag = "yes" if ts == lead else "no"
+            near = "yes" if abs(doric) <= NEAR_ORIC else "no"
+            if near == "yes":
+                # a l'interieur de la region d'initiation les deux fourches coexistent :
+                # le replichore n'a pas de sens, ne pas compter ces sites comme preuve
+                rep = lead = lag = "indefini"
             else:
-                ins = r.get("ins_strand_on_ref", "NA")
-                if ins in ("plus", "minus"):
-                    lag = "yes" if ("+" if ins == "plus" else "-") != lead else "no"
+                ts = site[2] if site[2] in ("+", "-") else None
+                if ts: lag = "yes" if ts == lead else "no"
+                else:
+                    ins = r.get("ins_strand_on_ref", "NA")
+                    if ins in ("plus", "minus"):
+                        lag = "yes" if ("+" if ins == "plus" else "-") != lead else "no"
         ann = annotate(feats, hm["ref"], hm["pos"])
     elif hm:
         sref, spos = f"{hm['label']}:{hm['ref']}", hm["pos"]
         ann = annotate(feats, hm["ref"], hm["pos"])
     stats[ec] += 1
     out.writerow([r[c] for c in IN] + [ec, flag, site[0], site[1], site[2], site[3],
-                                       sref, spos, doric, rep, lead, lag] + list(ann) + side
+                                       sref, spos, doric, near, rep, lead, lag] + list(ann) + side
                  + list(coint_info.get(uid, ("NA", "NA", "NA", "NA"))) + [uid])
 sys.stderr.write("classes apres reclassification:\n")
 for k, v in stats.most_common(): sys.stderr.write(f"  {k:24s}{v:5d}\n")
